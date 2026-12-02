@@ -5,9 +5,9 @@
 
 class AquaPilotApp {
   constructor() {
-    this.apiBase = window.location.hostname === "127.0.0.1" && window.location.port === "8000"
+    this.apiBase = (window.location.port === "8000" || window.location.port === "")
       ? ""
-      : "http://127.0.0.1:8000";
+      : `${window.location.protocol}//${window.location.hostname}:8000`;
 
     this.state = {
       isConnected: false,
@@ -84,6 +84,9 @@ class AquaPilotApp {
       investigatingComplaintId: null,
       investigatingComplaintCode: null,
       authSessionExpiredNotified: false,
+      portalEventsWs: null,
+      engineerViewMode: "orders",
+      engineerFocusedOrderId: null,
     };
 
     this.init();
@@ -107,9 +110,11 @@ class AquaPilotApp {
 
     // Check backend health & initial data
     await this.checkBackendHealth();
+    this.loadEngineers(true);
     this.checkInitialSession();
 
-    // Start runtime live synchronization loop (polls every 2.5s for live updates)
+    // Real-time WebSocket event hub + polling fallback (2.5s) across all 3 portals
+    this.startPortalLiveSocket();
     this.startRuntimeLiveSync();
 
     // Immediately refresh active portal data when returning to this browser tab
@@ -161,14 +166,30 @@ class AquaPilotApp {
     }
   }
 
+  getWsBase() {
+    const wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const wsHost = (window.location.port === "8000" || window.location.port === "")
+      ? window.location.host
+      : `${window.location.hostname}:8000`;
+    return `${wsProto}//${wsHost}`;
+  }
+
+  getRoutePortal() {
+    const p = (window.location.pathname || "/").toLowerCase().replace(/\/+$/, "");
+    if (p === "/authority") return "authority";
+    if (p === "/engineer") return "engineer";
+    return null;
+  }
+
   // ==========================================
   // Dual-Portal Authentication & Session Management
   // ==========================================
   checkInitialSession() {
+    const routePortal = this.getRoutePortal();
     const savedUser = sessionStorage.getItem("aquapilot_user");
     const savedPortal = sessionStorage.getItem("aquapilot_portal");
     const savedToken = sessionStorage.getItem("aquapilot_token");
-    if (savedUser && savedPortal && savedToken) {
+    if (savedUser && savedPortal && savedToken && (!routePortal || savedPortal === routePortal)) {
       try {
         const parsed = JSON.parse(savedUser);
         this.state.authToken = savedToken;
@@ -178,15 +199,17 @@ class AquaPilotApp {
         console.warn("Invalid session cache:", e);
       }
     }
-    sessionStorage.removeItem("aquapilot_user");
-    sessionStorage.removeItem("aquapilot_portal");
-    sessionStorage.removeItem("aquapilot_token");
-    this.state.authToken = null;
-    // Default to portal login screen if not authenticated
-    this.showLoginPortal();
+    if (!routePortal || savedPortal !== routePortal) {
+      sessionStorage.removeItem("aquapilot_user");
+      sessionStorage.removeItem("aquapilot_portal");
+      sessionStorage.removeItem("aquapilot_token");
+      this.state.authToken = null;
+    }
+    // Default to portal login screen (pre-selected to route portal if on /authority or /engineer)
+    this.showLoginPortal(routePortal);
   }
 
-  showLoginPortal() {
+  showLoginPortal(preferredTab = null) {
     const loginScreen = document.getElementById("portalLoginScreen");
     const centralDashboard = document.getElementById("centralCommandDashboard");
     const engineerPortal = document.getElementById("engineerDashboardPortal");
@@ -194,6 +217,23 @@ class AquaPilotApp {
     if (centralDashboard) centralDashboard.style.display = "none";
     if (engineerPortal) engineerPortal.style.display = "none";
     if (loginScreen) loginScreen.style.display = "flex";
+
+    const targetTab = preferredTab || this.getRoutePortal();
+    const tabAuth = document.getElementById("tabAuthorityLogin");
+    const tabEng = document.getElementById("tabEngineerLogin");
+    const formAuth = document.getElementById("authorityLoginForm");
+    const formEng = document.getElementById("engineerLoginForm");
+    if (targetTab === "engineer" && tabEng && tabAuth && formEng && formAuth) {
+      tabEng.classList.add("active");
+      tabAuth.classList.remove("active");
+      formEng.style.display = "block";
+      formAuth.style.display = "none";
+    } else if (targetTab === "authority" && tabEng && tabAuth && formEng && formAuth) {
+      tabAuth.classList.add("active");
+      tabEng.classList.remove("active");
+      formAuth.style.display = "block";
+      formEng.style.display = "none";
+    }
   }
 
   setSession(user, portalType, persist = true) {
@@ -236,6 +276,7 @@ class AquaPilotApp {
       if (statusEl) statusEl.textContent = user.status || "Available";
 
       // Load work orders assigned to this engineer
+      this.switchEngineerView(this.state.engineerViewMode || "orders");
       this.loadEngineerPortalData();
     }
   }
@@ -391,6 +432,81 @@ class AquaPilotApp {
         this.renderEngineerOrders(this.state.engineerWorkOrders, this.state.engineerFilter);
       });
     });
+
+    // Engineer view mode switcher (Work Orders vs Dispatch Map)
+    document.querySelectorAll(".eng-view-tab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const view = btn.getAttribute("data-eng-view") || "orders";
+        this.switchEngineerView(view);
+      });
+    });
+
+    // Multi-device LAN / Mobile URLs modal
+    const accessBtn = document.getElementById("showAccessUrlsBtn");
+    const accessModal = document.getElementById("accessUrlsModal");
+    const closeAccess = document.getElementById("closeAccessUrlsModalBtn");
+    const doneAccess = document.getElementById("doneAccessUrlsModalBtn");
+    if (accessBtn && accessModal) {
+      accessBtn.addEventListener("click", () => this.openAccessUrlsModal());
+    }
+    [closeAccess, doneAccess].forEach((b) => {
+      if (b && accessModal) {
+        b.addEventListener("click", () => { accessModal.style.display = "none"; });
+      }
+    });
+  }
+
+  switchEngineerView(view = "orders") {
+    this.state.engineerViewMode = view;
+    const ordTab = document.getElementById("engTabOrdersBtn");
+    const mapTab = document.getElementById("engTabMapBtn");
+    const ordersFeed = document.getElementById("engineerWorkOrdersContainer");
+    const mapCard = document.getElementById("engineerMapCard");
+    if (ordTab && mapTab) {
+      ordTab.classList.toggle("active", view === "orders");
+      ordTab.className = `btn btn-sm ${view === "orders" ? "btn-primary" : "btn-outline"} eng-view-tab active`;
+      if (view !== "orders") ordTab.classList.remove("active");
+      mapTab.classList.toggle("active", view === "map");
+      mapTab.className = `btn btn-sm ${view === "map" ? "btn-primary" : "btn-outline"} eng-view-tab${view === "map" ? " active" : ""}`;
+    }
+    if (ordersFeed) ordersFeed.style.display = view === "orders" ? "flex" : "none";
+    if (mapCard) mapCard.style.display = view === "map" ? "block" : "none";
+    if (view === "map") {
+      setTimeout(() => this.renderEngineerDispatchMap(this.state.engineerWorkOrders || [], true), 40);
+    }
+  }
+
+  async openAccessUrlsModal() {
+    const modal = document.getElementById("accessUrlsModal");
+    const body = document.getElementById("accessUrlsModalBody");
+    if (!modal || !body) return;
+    modal.style.display = "flex";
+    body.innerHTML = '<p class="small text-muted">Detecting active Wi-Fi / LAN address...</p>';
+    try {
+      const res = await fetch(`${this.apiBase}/api/system/access-urls`);
+      const data = await res.json();
+      const net = data.network;
+      const loc = data.local || {};
+      body.innerHTML = `
+        <div style="font-size:13px; line-height:1.6;">
+          <p style="margin-top:0;">Open all three portals against this single shared AquaPilot backend (port <strong>${this.escapeHtml(String(data.port || "8000"))}</strong>):</p>
+          <div style="background:#f8fafc; border:1px solid #cbd5e1; border-radius:8px; padding:10px 12px; margin-bottom:10px;">
+            <strong>1. Laptop / Desktop Portals</strong>
+            <div style="margin-top:4px;">🏛️ Authority Portal: <a href="${this.escapeHtml(loc.authority)}" target="_blank"><code>${this.escapeHtml(loc.authority)}</code></a></div>
+            <div>💧 General Public Portal: <a href="${this.escapeHtml(loc.public)}" target="_blank"><code>${this.escapeHtml(loc.public)}</code></a></div>
+          </div>
+          <div style="background:#ecfdf5; border:1px solid #6ee7b7; border-radius:8px; padding:10px 12px;">
+            <strong>2. Separate Mobile Phone (Same Wi-Fi)</strong>
+            ${net ? `
+              <div style="margin-top:4px;">👷 Field Engineer Portal:<br><code style="font-size:13px; color:#065f46; font-weight:700;">${this.escapeHtml(net.engineer)}</code></div>
+              <div class="small text-muted" style="margin-top:6px;">LAN Public Portal: <code>${this.escapeHtml(net.public)}</code></div>
+            ` : `<div class="small text-muted" style="margin-top:4px;">No active Wi-Fi/LAN IP detected. Ensure the server binds to <code>0.0.0.0:8000</code> and both devices share the same Wi-Fi network.</div>`}
+          </div>
+        </div>
+      `;
+    } catch (e) {
+      body.innerHTML = '<p class="small text-danger">Unable to query server LAN addresses.</p>';
+    }
   }
 
   // ==========================================
@@ -2783,11 +2899,7 @@ class AquaPilotApp {
 
   startRealtimeStream() {
     // Attempt WebSocket connection first
-    const wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const wsHost = window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost"
-      ? "127.0.0.1:8000"
-      : `${window.location.hostname}:8000`;
-    const wsUrl = `${wsProto}//${wsHost}/ws/monitoring`;
+    const wsUrl = `${this.getWsBase()}/ws/monitoring`;
 
     try {
       this.state.ws = new WebSocket(wsUrl);
@@ -4363,6 +4475,48 @@ class AquaPilotApp {
     }
   }
 
+  startPortalLiveSocket() {
+    if (this.state.portalEventsWs) {
+      try { this.state.portalEventsWs.close(); } catch (_) {}
+      this.state.portalEventsWs = null;
+    }
+    const wsUrl = `${this.getWsBase()}/ws/events`;
+    try {
+      const ws = new WebSocket(wsUrl);
+      this.state.portalEventsWs = ws;
+      ws.onmessage = async (event) => {
+        try {
+          const msg = JSON.parse(event.data || "{}");
+          if (!msg.event || msg.event === "connected" || msg.event === "heartbeat") return;
+          if (this.state.currentPortal === "authority") {
+            await Promise.all([
+              this.loadComplaints(true),
+              this.loadWorkOrders(true),
+              this.loadIncidents(true),
+              this.loadEngineers(true),
+            ]);
+            if (this.state.selectedComplaintId && document.getElementById("section-complaints")?.classList.contains("active")) {
+              this.selectComplaint(this.state.selectedComplaintId);
+            }
+          } else if (this.state.currentPortal === "engineer") {
+            await this.loadEngineerPortalData(true);
+          }
+        } catch (err) {
+          // Ignore malformed keepalive frames
+        }
+      };
+      ws.onclose = () => {
+        this.state.portalEventsWs = null;
+        setTimeout(() => this.startPortalLiveSocket(), 4000);
+      };
+      ws.onerror = () => {
+        try { ws.close(); } catch (_) {}
+      };
+    } catch (_) {
+      // Polling fallback handles live sync when WebSocket is unavailable
+    }
+  }
+
   startRuntimeLiveSync() {
     if (this._syncInterval) clearInterval(this._syncInterval);
     this._syncInterval = setInterval(async () => {
@@ -4419,23 +4573,146 @@ class AquaPilotApp {
   async loadEngineerPortalData(silent = false) {
     if (!this.state.currentUser || this.state.currentPortal !== "engineer") return;
     try {
-      const res = await fetch(`${this.apiBase}/api/engineers/${this.state.currentUser.id}/work-orders`);
+      const res = await fetch(`${this.apiBase}/api/engineers/${this.state.currentUser.id}/work-orders`, {
+        headers: this.authHeaders(),
+      });
+      if (res.status === 401 || res.status === 403) {
+        this._handleUnauthorized("Engineer session unauthorized or expired. Please sign in again.");
+        return;
+      }
       if (res.ok) {
         this.state.engineerWorkOrders = await res.json();
         this.updateEngineerKpis(this.state.engineerWorkOrders);
         this.renderEngineerOrders(this.state.engineerWorkOrders, this.state.engineerFilter);
         this.updateEngineerNotifications(this.state.engineerWorkOrders, Boolean(silent));
+        if (!this.state.networkElements) {
+          try {
+            const elRes = await fetch(`${this.apiBase}/api/network/elements`);
+            if (elRes.ok) this.state.networkElements = await elRes.json();
+          } catch (_) {}
+        }
+        if (this.state.engineerViewMode === "map") {
+          this.renderEngineerDispatchMap(this.state.engineerWorkOrders, false);
+        }
       }
     } catch (err) {
       if (!silent) console.warn("Failed to load engineer work orders:", err);
     }
   }
 
+  focusEngineerMapOnOrder(woId) {
+    this.state.engineerFocusedOrderId = woId;
+    this.switchEngineerView("map");
+    setTimeout(() => this.renderEngineerDispatchMap(this.state.engineerWorkOrders || [], true, woId), 60);
+  }
+
+  renderEngineerDispatchMap(orders = [], fit = true, focusWoId = null) {
+    const el = document.getElementById("engineerFieldMap");
+    if (!el || typeof L === "undefined") return;
+
+    const elements = this.state.networkElements;
+    const isGeo = elements && elements.geo_mode;
+    const centerLat = (elements && elements.location && elements.location.lat) || 12.333285;
+    const centerLon = (elements && elements.location && elements.location.lon) || 76.612560;
+
+    if (!this.state.leafletMaps["engineerFieldMap"]) {
+      const map = L.map("engineerFieldMap", { zoomControl: true }).setView([centerLat, centerLon], 15);
+      L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+        attribution: "&copy; OpenStreetMap",
+        maxZoom: 19,
+      }).addTo(map);
+      this.state.leafletMaps["engineerFieldMap"] = map;
+      this.state.leafletOverlayGroups["engineerFieldMap"] = L.layerGroup().addTo(map);
+    }
+
+    const map = this.state.leafletMaps["engineerFieldMap"];
+    const layer = this.state.leafletOverlayGroups["engineerFieldMap"];
+    map.invalidateSize();
+    layer.clearLayers();
+
+    const nodeLatLng = {};
+    if (elements && Array.isArray(elements.nodes)) {
+      elements.nodes.forEach((n) => {
+        if (typeof n.lat === "number" && typeof n.lon === "number") {
+          nodeLatLng[n.id] = [n.lat, n.lon];
+        } else if (!isGeo && typeof n.x === "number" && typeof n.y === "number") {
+          nodeLatLng[n.id] = [centerLat + (n.y - 50) * 0.0001, centerLon + (n.x - 50) * 0.0001];
+        }
+      });
+    }
+
+    const suspectedSet = new Set((orders || []).map((w) => w.suspected_pipe).filter(Boolean));
+    if (elements && Array.isArray(elements.pipes)) {
+      elements.pipes.forEach((p) => {
+        const a = nodeLatLng[p.start_node];
+        const b = nodeLatLng[p.end_node];
+        if (!a || !b) return;
+        const isTarget = suspectedSet.has(p.id);
+        L.polyline([a, b], {
+          color: isTarget ? "#dc2626" : "#0284c7",
+          weight: isTarget ? 5 : 2.5,
+          opacity: isTarget ? 0.95 : 0.6,
+        }).bindPopup(`<strong>Pipe ${this.escapeHtml(p.id)}</strong><br>${this.escapeHtml(p.start_node)} → ${this.escapeHtml(p.end_node)}`)
+          .addTo(layer);
+      });
+    }
+
+    const boundsPts = [];
+    let focusedMarker = null;
+    (orders || []).forEach((wo) => {
+      let lat = wo.complaint_lat;
+      let lon = wo.complaint_lon;
+      if ((lat === null || lat === undefined || lon === null || lon === undefined) && elements && Array.isArray(elements.pipes)) {
+        const pipeObj = elements.pipes.find((p) => p.id === wo.suspected_pipe);
+        if (pipeObj && nodeLatLng[pipeObj.start_node] && nodeLatLng[pipeObj.end_node]) {
+          lat = (nodeLatLng[pipeObj.start_node][0] + nodeLatLng[pipeObj.end_node][0]) / 2;
+          lon = (nodeLatLng[pipeObj.start_node][1] + nodeLatLng[pipeObj.end_node][1]) / 2;
+        }
+      }
+      if (typeof lat !== "number" || typeof lon !== "number") return;
+      boundsPts.push([lat, lon]);
+      const isFocused = Number(focusWoId || this.state.engineerFocusedOrderId) === Number(wo.id);
+      const isResolved = ["Completed", "Resolved", "Verified and Closed"].includes(wo.status);
+      const pin = L.circleMarker([lat, lon], {
+        radius: isFocused ? 11 : 8,
+        color: "#ffffff",
+        weight: 2,
+        fillColor: isResolved ? "#059669" : "#dc2626",
+        fillOpacity: 0.95,
+      }).bindPopup(
+        `<div style="min-width:180px;">` +
+        `<strong>${this.escapeHtml(wo.order_code)}</strong> (${this.escapeHtml(wo.status)})<br>` +
+        `<span>Pipe: <strong>${this.escapeHtml(wo.suspected_pipe)}</strong> &bull; ${this.escapeHtml(wo.priority)}</span><br>` +
+        `${wo.complaint_code ? `<span>Complaint: ${this.escapeHtml(wo.complaint_code)}</span><br>` : ""}` +
+        `<small>${this.escapeHtml(wo.complaint_address || wo.location_desc || `${lat.toFixed(5)}, ${lon.toFixed(5)}`)}</small>` +
+        `</div>`
+      ).addTo(layer);
+      if (isFocused) focusedMarker = { marker: pin, lat, lon, wo };
+    });
+
+    const lbl = document.getElementById("engMapFocusLabel");
+    if (focusedMarker) {
+      map.setView([focusedMarker.lat, focusedMarker.lon], 16);
+      focusedMarker.marker.openPopup();
+      if (lbl) lbl.textContent = `${focusedMarker.wo.order_code} · Pipe ${focusedMarker.wo.suspected_pipe}`;
+    } else if (fit && boundsPts.length > 0) {
+      if (boundsPts.length === 1) {
+        map.setView(boundsPts[0], 16);
+      } else {
+        map.fitBounds(L.latLngBounds(boundsPts).pad(0.25));
+      }
+      if (lbl) lbl.textContent = `${boundsPts.length} Assigned Location(s)`;
+    } else if (fit) {
+      map.setView([centerLat, centerLon], 15);
+      if (lbl) lbl.textContent = "Network Overview";
+    }
+  }
+
   updateEngineerKpis(orders) {
     const total = orders.length;
     const pending = orders.filter(w => w.status === "Assigned" || w.status === "Pending").length;
-    const inProgress = orders.filter(w => ["Accepted", "En Route", "On Site", "Repair In Progress", "In Progress"].includes(w.status)).length;
-    const completed = orders.filter(w => ["Completed", "Verified and Closed", "Resolved"].includes(w.status)).length;
+    const inProgress = orders.filter(w => ["Accepted", "En Route", "On Site", "Work in Progress", "Repair In Progress", "In Progress", "Awaiting Verification"].includes(w.status)).length;
+    const completed = orders.filter(w => ["Completed", "Verified and Closed", "Resolved", "Closed"].includes(w.status)).length;
 
     const elTotal = document.getElementById("engKpiTotal");
     const elPending = document.getElementById("engKpiPending");
@@ -4467,14 +4744,18 @@ class AquaPilotApp {
       case "En Route":
         return 1;
       case "On Site":
+      case "Work in Progress":
         return 2;
       case "Repair In Progress":
       case "In Progress":
         return 3;
+      case "Awaiting Verification":
       case "Completed":
+        return 4;
       case "Verified and Closed":
       case "Resolved":
-        return 4;
+      case "Closed":
+        return 5;
       default:
         return 0;
     }
@@ -4489,11 +4770,15 @@ class AquaPilotApp {
       case "En Route":
         return "badge-info";
       case "On Site":
+      case "Work in Progress":
       case "Repair In Progress":
+      case "In Progress":
+      case "Awaiting Verification":
         return "badge-primary";
       case "Completed":
       case "Resolved":
       case "Verified and Closed":
+      case "Closed":
         return "badge-success";
       default:
         return "badge-neutral";
@@ -4508,9 +4793,9 @@ class AquaPilotApp {
     if (filter === "pending") {
       filtered = orders.filter(w => w.status === "Assigned" || w.status === "Pending");
     } else if (filter === "active") {
-      filtered = orders.filter(w => ["Accepted", "En Route", "On Site", "Repair In Progress", "In Progress"].includes(w.status));
+      filtered = orders.filter(w => ["Accepted", "En Route", "On Site", "Work in Progress", "Repair In Progress", "In Progress", "Awaiting Verification"].includes(w.status));
     } else if (filter === "completed") {
-      filtered = orders.filter(w => ["Completed", "Verified and Closed", "Resolved"].includes(w.status));
+      filtered = orders.filter(w => ["Completed", "Verified and Closed", "Resolved", "Closed"].includes(w.status));
     }
 
     if (!filtered || filtered.length === 0) {
@@ -4533,16 +4818,18 @@ class AquaPilotApp {
       { id: 1, label: "2. Accepted" },
       { id: 2, label: "3. On Site" },
       { id: 3, label: "4. Repairing" },
-      { id: 4, label: "5. Solved" },
+      { id: 4, label: "5. Verify" },
+      { id: 5, label: "6. Solved" },
     ];
 
     container.innerHTML = filtered.map((wo) => {
       const currentStepIdx = this.getStepIndex(wo.status);
+      const isFullySolved = ["Resolved", "Verified and Closed", "Closed"].includes(wo.status);
 
       const stepperHtml = stepsDef.map((s, idx) => {
         let nodeClass = "step-node";
         let checkIcon = idx + 1;
-        if (idx < currentStepIdx) {
+        if (idx < currentStepIdx || (isFullySolved && idx === currentStepIdx)) {
           nodeClass += " completed";
           checkIcon = "✓";
         } else if (idx === currentStepIdx) {
@@ -4556,7 +4843,7 @@ class AquaPilotApp {
         `;
       }).join("");
 
-      // Dynamic action buttons according to the current operational stage
+      // Strict step-by-step progression: Dispatched -> Accepted -> On Site -> Repair In Progress -> Awaiting Verification -> Resolved
       let actionButtons = "";
       if (wo.status === "Assigned" || wo.status === "Pending") {
         actionButtons = `
@@ -4566,29 +4853,32 @@ class AquaPilotApp {
         `;
       } else if (wo.status === "Accepted" || wo.status === "En Route") {
         actionButtons = `
-          <button class="btn btn-primary" style="background:#0284c7; border-color:#0284c7;" onclick="app.advanceEngineerOrderWithDefault(${wo.id}, 'Work in Progress', 'Arrived on site at Pipe ${wo.suspected_pipe}. Commencing physical acoustic & visual inspection.')">
-            📍 Mark Reached Location (Work in Progress)
+          <button class="btn btn-primary" style="background:#0284c7; border-color:#0284c7;" onclick="app.advanceEngineerOrderWithDefault(${wo.id}, 'On Site', 'Reached site at Pipe ${wo.suspected_pipe}. Performing on-site inspection.')">
+            📍 Mark Reached Site (On Site)
           </button>
         `;
-      } else if (wo.status === "On Site" || wo.status === "Work in Progress" || wo.status === "Repair In Progress" || wo.status === "In Progress") {
+      } else if (wo.status === "On Site" || wo.status === "Work in Progress") {
+        actionButtons = `
+          <button class="btn btn-primary" style="background:#d97706; border-color:#d97706;" onclick="app.submitEngineerOutcome(${wo.id}, '${wo.suspected_pipe}', 'Repair In Progress')">
+            🔧 Start Repairing (Repair In Progress)
+          </button>
+        `;
+      } else if (wo.status === "Repair In Progress" || wo.status === "In Progress") {
         actionButtons = `
           <button class="btn btn-primary" style="background:#059669; border-color:#059669;" onclick="app.submitEngineerOutcome(${wo.id}, '${wo.suspected_pipe}', 'Awaiting Verification')">
             📋 Submit Inspection &amp; Mark Awaiting Verification
-          </button>
-          <button class="btn btn-outline" style="margin-left:6px;" onclick="app.submitEngineerOutcome(${wo.id}, '${wo.suspected_pipe}', 'Resolved')">
-            🎉 Mark Resolved
           </button>
         `;
       } else if (wo.status === "Awaiting Verification" || wo.status === "Completed") {
         actionButtons = `
           <button class="btn btn-primary" style="background:#059669; border-color:#059669;" onclick="app.submitEngineerOutcome(${wo.id}, '${wo.suspected_pipe}', 'Resolved')">
-            ✅ Confirm Resolved
+            🎉 Mark Problem Solved (Resolved)
           </button>
         `;
       } else {
         actionButtons = `
           <span style="color:#059669; font-weight:700; font-size:13px; display:flex; align-items:center; gap:6px;">
-            <span>✓</span> Problem Resolved & Verified by Central Command
+            <span>✓</span> Problem Solved &amp; Verified
           </span>
         `;
       }
@@ -4618,19 +4908,25 @@ class AquaPilotApp {
             <div>
               <span class="text-muted" style="display:block; margin-bottom:2px;">Target / Suspected Pipeline</span>
               <strong>Pipe ${this.escapeHtml(wo.suspected_pipe)}</strong>
-              ${wo.location_desc ? `<small class="text-muted" style="display:block;">📍 ${this.escapeHtml(wo.location_desc)}</small>` : ""}
+              ${wo.location_desc || wo.complaint_address ? `<small class="text-muted" style="display:block;">📍 ${this.escapeHtml(wo.complaint_address || wo.location_desc)}</small>` : ""}
+              ${typeof wo.complaint_lat === "number" && typeof wo.complaint_lon === "number" ? `<small class="text-muted" style="display:block;">GPS: ${wo.complaint_lat.toFixed(5)}, ${wo.complaint_lon.toFixed(5)}</small>` : ""}
             </div>
             <div>
-              <span class="text-muted" style="display:block; margin-bottom:2px;">Assigned Field Engineer</span>
-              <strong>${this.escapeHtml(wo.engineer_name || (this.state.currentUser ? this.state.currentUser.name : 'Engineer'))}</strong>
+              <span class="text-muted" style="display:block; margin-bottom:2px;">Incident Details</span>
+              <strong>${this.escapeHtml(wo.incident_code || `INC-${wo.incident_id}`)}</strong>
+              ${wo.incident_severity || wo.incident_status ? `<small class="text-muted" style="display:block;">${this.escapeHtml(wo.incident_severity || "")}${wo.incident_status ? ` · ${this.escapeHtml(wo.incident_status)}` : ""}</small>` : ""}
             </div>
             <div>
-              <span class="text-muted" style="display:block; margin-bottom:2px;">Dispatched / Evidence</span>
-              <span>${wo.created_at ? new Date(wo.created_at).toLocaleTimeString() : 'Recent'} (${wo.evidence_count || 0} photo(s))</span>
+              <span class="text-muted" style="display:block; margin-bottom:2px;">Assigned / Evidence</span>
+              <span>${this.escapeHtml(wo.engineer_name || (this.state.currentUser ? this.state.currentUser.name : 'Engineer'))}</span>
+              <small class="text-muted" style="display:block;">${wo.created_at ? new Date(wo.created_at).toLocaleTimeString() : 'Recent'} · ${wo.evidence_count || 0} photo(s)</small>
             </div>
             <div>
               <span class="text-muted" style="display:block; margin-bottom:2px;">Resolution Status</span>
               <strong style="color: ${wo.status === 'Completed' || wo.status === 'Resolved' ? '#059669' : '#0284c7'}">${this.escapeHtml(wo.status)}</strong>
+              <div style="margin-top:4px;">
+                <button type="button" class="btn btn-sm btn-outline" style="padding:3px 8px; font-size:11px;" onclick="app.focusEngineerMapOnOrder(${wo.id})">🗺️ Locate on Map</button>
+              </div>
             </div>
           </div>
 
@@ -4640,23 +4936,33 @@ class AquaPilotApp {
             <div style="margin-top:4px;"><strong>Latest Update:</strong> ${this.escapeHtml(wo.notes || 'Emergency burst investigation requested by Central Operations.')}</div>
             ${wo.inspection_outcome ? `<div style="margin-top:4px;"><strong>Inspection Outcome:</strong> ${this.escapeHtml(wo.inspection_outcome)}</div>` : ""}
             ${wo.repair_action ? `<div style="margin-top:4px;"><strong>Repair Action:</strong> ${this.escapeHtml(wo.repair_action)}</div>` : ""}
+            ${(wo.evidence_items || []).length ? `
+              <div class="eng-evidence-gallery">
+                ${(wo.evidence_items || []).map((ev) => `
+                  <a class="eng-evidence-thumb" href="${this.apiBase}${this.escapeHtml(ev.photo_url)}" target="_blank" rel="noopener">
+                    <img src="${this.apiBase}${this.escapeHtml(ev.photo_url)}" alt="${this.escapeHtml(ev.photo_type || 'Evidence')}">
+                    <span>${this.escapeHtml(ev.photo_type || 'repair')}</span>
+                  </a>
+                `).join("")}
+              </div>
+            ` : ""}
           </div>
 
           <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px;">
             <input type="text" id="engOutcomeInput_${wo.id}" class="form-control form-control-sm" style="flex:1; min-width:180px;" placeholder="Inspection outcome..." value="${this.escapeHtml(wo.inspection_outcome || '')}">
             <input type="text" id="engRepairInput_${wo.id}" class="form-control form-control-sm" style="flex:1; min-width:180px;" placeholder="Repair action taken..." value="${this.escapeHtml(wo.repair_action || '')}">
             <label class="btn btn-sm btn-outline file-btn-label" style="margin:0;">
-              📷 Upload Photo <input type="file" accept=".jpg,.jpeg,.png,.webp" style="display:none;" onchange="app.uploadWorkOrderEvidence(${wo.id}, this)">
+              📷 Upload Photo <input type="file" accept="image/*" capture="environment" style="display:none;" onchange="app.uploadWorkOrderEvidence(${wo.id}, this)">
             </label>
           </div>
 
           <div class="order-actions-bar">
             <div>
               <small class="text-muted" style="display:flex; align-items:center; gap:6px;">
-                <span class="live-sync-pulse"></span> Runtime synchronization with Municipal Central Command active.
+                <span class="live-sync-pulse"></span> Live multi-device sync with Central Command &amp; Citizen Tracker active.
               </small>
             </div>
-            <div>
+            <div class="eng-order-actions-group">
               ${actionButtons}
             </div>
           </div>
@@ -4675,6 +4981,7 @@ class AquaPilotApp {
     try {
       const res = await fetch(`${this.apiBase}/api/work-orders/${woId}/evidence`, {
         method: "POST",
+        headers: this.authHeaders(),
         body: fd,
       });
       if (!res.ok) {
@@ -4711,7 +5018,7 @@ class AquaPilotApp {
 
       const res = await fetch(`${this.apiBase}/api/work-orders/${woId}`, {
         method: "PATCH",
-        headers: { "Content-Type": "application/json" },
+        headers: this.authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify(body),
       });
 

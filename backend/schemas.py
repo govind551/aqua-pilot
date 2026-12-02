@@ -344,6 +344,12 @@ class WorkOrderResponse(BaseModel):
     incident_id: int
     complaint_id: Optional[int] = None
     complaint_code: Optional[str] = None
+    complaint_lat: Optional[float] = None
+    complaint_lon: Optional[float] = None
+    complaint_address: Optional[str] = None
+    incident_code: Optional[str] = None
+    incident_severity: Optional[str] = None
+    incident_status: Optional[str] = None
     engineer_id: Optional[int]
     engineer_name: Optional[str] = None
     suspected_pipe: str
@@ -354,6 +360,7 @@ class WorkOrderResponse(BaseModel):
     inspection_outcome: Optional[str] = None
     repair_action: Optional[str] = None
     evidence_count: int = 0
+    evidence_items: List[Dict[str, Any]] = Field(default_factory=list)
     priority: str
     status: str
     notes: Optional[str]

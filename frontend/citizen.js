@@ -5,14 +5,25 @@
 
 class CitizenPortal {
   constructor() {
-    this.apiBase = window.location.hostname === "127.0.0.1" && window.location.port === "8000"
+    this.apiBase = (window.location.port === "8000" || window.location.port === "")
       ? ""
-      : "http://127.0.0.1:8000";
+      : `${window.location.protocol}//${window.location.hostname}:8000`;
     this.map = null;
     this.marker = null;
     this.defaultLat = 12.333285;
     this.defaultLon = 76.612560;
+    this.activeTrackQuery = null;
+    this.trackWs = null;
+    this.trackPollTimer = null;
     this.init();
+  }
+
+  getWsBase() {
+    const wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const wsHost = (window.location.port === "8000" || window.location.port === "")
+      ? window.location.host
+      : `${window.location.hostname}:8000`;
+    return `${wsProto}//${wsHost}`;
   }
 
   async init() {
@@ -33,6 +44,41 @@ class CitizenPortal {
     } else if (tabParam === "track") {
       this.switchTab("track");
     }
+
+    this.startLiveTrackSocket();
+    this.startLiveTrackPolling();
+  }
+
+  startLiveTrackSocket() {
+    try {
+      const ws = new WebSocket(`${this.getWsBase()}/ws/events`);
+      this.trackWs = ws;
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data || "{}");
+          if (!msg.event || msg.event === "connected" || msg.event === "heartbeat") return;
+          if (this.activeTrackQuery && document.getElementById("citizenTrackSection")?.style.display !== "none") {
+            this.performTrackLookup(true);
+          }
+        } catch (_) {}
+      };
+      ws.onclose = () => {
+        this.trackWs = null;
+        setTimeout(() => this.startLiveTrackSocket(), 5000);
+      };
+      ws.onerror = () => {
+        try { ws.close(); } catch (_) {}
+      };
+    } catch (_) {}
+  }
+
+  startLiveTrackPolling() {
+    if (this.trackPollTimer) clearInterval(this.trackPollTimer);
+    this.trackPollTimer = setInterval(() => {
+      if (this.activeTrackQuery && document.getElementById("citizenTrackSection")?.style.display !== "none") {
+        this.performTrackLookup(true);
+      }
+    }, 4000);
   }
 
   bindTabs() {
@@ -292,19 +338,21 @@ class CitizenPortal {
     });
   }
 
-  async performTrackLookup() {
+  async performTrackLookup(silent = false) {
     const errBox = document.getElementById("trackErrorBox");
     const card = document.getElementById("trackResultCard");
-    errBox.style.display = "none";
+    if (!silent) errBox.style.display = "none";
 
-    const code = document.getElementById("trackComplaintCode").value.trim();
-    const pin = document.getElementById("trackVerificationCode").value.trim();
-    const contact = document.getElementById("trackContactVerify").value.trim();
+    const code = (silent && this.activeTrackQuery ? this.activeTrackQuery.code : document.getElementById("trackComplaintCode").value.trim());
+    const pin = (silent && this.activeTrackQuery ? this.activeTrackQuery.pin : document.getElementById("trackVerificationCode").value.trim());
+    const contact = (silent && this.activeTrackQuery ? this.activeTrackQuery.contact : document.getElementById("trackContactVerify").value.trim());
 
     if (!code) return;
     if (!pin && !contact) {
-      errBox.textContent = "Please enter either your Verification Code or registered phone/email.";
-      errBox.style.display = "block";
+      if (!silent) {
+        errBox.textContent = "Please enter either your Verification Code or registered phone/email.";
+        errBox.style.display = "block";
+      }
       return;
     }
 
@@ -318,6 +366,7 @@ class CitizenPortal {
       if (!res.ok) {
         throw new Error(data.detail || "Unable to retrieve complaint status.");
       }
+      this.activeTrackQuery = { code, pin, contact };
 
       document.getElementById("trkTitle").textContent = `${data.complaint_code} — ${data.category_label}`;
       document.getElementById("trkMeta").textContent = `Submitted: ${data.created_at ? new Date(data.created_at).toLocaleString() : "--"} · Affected households: ${data.affected_households_est || 1}`;
@@ -366,9 +415,12 @@ class CitizenPortal {
 
       card.style.display = "block";
     } catch (err) {
-      card.style.display = "none";
-      errBox.textContent = err.message;
-      errBox.style.display = "block";
+      if (!silent) {
+        this.activeTrackQuery = null;
+        card.style.display = "none";
+        errBox.textContent = err.message;
+        errBox.style.display = "block";
+      }
     }
   }
 

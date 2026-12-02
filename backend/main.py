@@ -7,8 +7,9 @@ import logging
 import os
 import secrets
 import shutil
+import socket
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 from dotenv import load_dotenv
 import pandas as pd
@@ -32,7 +33,8 @@ from fastapi import (
     status,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
 import wntr
 
@@ -111,7 +113,13 @@ from backend.geo import (
     search_locations,
 )
 from backend.gemini_validator import validate_decision_with_gemini
-from backend.auth import create_access_token, decode_access_token, extract_bearer_token, require_roles
+from backend.auth import (
+    check_optional_bearer_roles,
+    create_access_token,
+    decode_access_token,
+    extract_bearer_token,
+    require_roles,
+)
 from backend.notifications import notification_dispatcher
 from backend.complaints import (
     COMPLAINT_CATEGORIES,
@@ -131,9 +139,85 @@ from backend.complaints import (
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("aquapilot.main")
 
+FRONTEND_DIR = _ROOT_DIR / "frontend"
+_MAIN_EVENT_LOOP: Optional[asyncio.AbstractEventLoop] = None
+
+
+class PortalEventHub:
+    """Broadcasts live complaint, work-order, and incident events to all connected WebSocket/SSE portal clients."""
+
+    def __init__(self) -> None:
+        self.ws_clients: Set[WebSocket] = set()
+        self.sse_queues: Set[asyncio.Queue] = set()
+
+    async def broadcast(self, event_name: str, payload: Optional[Dict[str, Any]] = None) -> None:
+        message = json.dumps({
+            "event": event_name,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            **(payload or {}),
+        })
+        dead_ws: List[WebSocket] = []
+        for ws in list(self.ws_clients):
+            try:
+                await ws.send_text(message)
+            except Exception:
+                dead_ws.append(ws)
+        for ws in dead_ws:
+            self.ws_clients.discard(ws)
+
+        for q in list(self.sse_queues):
+            try:
+                q.put_nowait(message)
+            except Exception:
+                pass
+
+
+portal_event_hub = PortalEventHub()
+
+
+def broadcast_portal_event(event_name: str, payload: Optional[Dict[str, Any]] = None) -> None:
+    """Thread-safe trigger usable from both sync and async FastAPI route handlers."""
+    try:
+        running = asyncio.get_running_loop()
+        running.create_task(portal_event_hub.broadcast(event_name, payload))
+        return
+    except RuntimeError:
+        pass
+    if _MAIN_EVENT_LOOP and _MAIN_EVENT_LOOP.is_running():
+        try:
+            asyncio.run_coroutine_threadsafe(
+                portal_event_hub.broadcast(event_name, payload),
+                _MAIN_EVENT_LOOP,
+            )
+        except Exception:
+            pass
+
+
+def _discover_lan_ipv4() -> List[str]:
+    ips: List[str] = []
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.connect(("8.8.8.8", 80))
+        primary = sock.getsockname()[0]
+        sock.close()
+        if primary and not primary.startswith("127."):
+            ips.append(primary)
+    except Exception:
+        pass
+    try:
+        for res in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            addr = res[4][0]
+            if addr and not addr.startswith("127.") and addr not in ips:
+                ips.append(addr)
+    except Exception:
+        pass
+    return ips
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global _MAIN_EVENT_LOOP
+    _MAIN_EVENT_LOOP = asyncio.get_running_loop()
     # Startup: ensure directories and database tables exist
     UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
     DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -141,6 +225,7 @@ async def lifespan(app: FastAPI):
     logger.info("AquaPilot Database initialized successfully.")
     yield
     # Shutdown
+    _MAIN_EVENT_LOOP = None
     logger.info("AquaPilot server shutting down.")
 
 
@@ -205,6 +290,32 @@ def get_config():
         default_thresholds={"pressure_drop_m": 5.0, "hospital_min_pressure_m": 20.0},
         simulation_engine="WNTR/EPANET",
     )
+
+
+@app.get("/api/system/access-urls")
+def get_access_urls(request: Request):
+    """Returns local and LAN URLs for simultaneous desktop + mobile multi-portal demonstrations."""
+    lan_ips = _discover_lan_ipv4()
+    host_hdr = request.headers.get("host") or "127.0.0.1:8000"
+    port = host_hdr.split(":")[-1] if ":" in host_hdr else "8000"
+    primary_lan = lan_ips[0] if lan_ips else None
+    base_lan = f"http://{primary_lan}:{port}" if primary_lan else None
+    return {
+        "lan_ips": lan_ips,
+        "port": port,
+        "local": {
+            "gateway": f"http://127.0.0.1:{port}/",
+            "authority": f"http://127.0.0.1:{port}/authority",
+            "engineer": f"http://127.0.0.1:{port}/engineer",
+            "public": f"http://127.0.0.1:{port}/public",
+        },
+        "network": {
+            "gateway": f"{base_lan}/",
+            "authority": f"{base_lan}/authority",
+            "engineer": f"{base_lan}/engineer",
+            "public": f"{base_lan}/public",
+        } if base_lan else None,
+    }
 
 
 # ==========================================
@@ -1172,8 +1283,9 @@ def list_incidents(db: Session = Depends(get_db)):
 
 
 @app.post("/api/incidents", response_model=IncidentResponse)
-def create_incident(inc: IncidentCreate, db: Session = Depends(get_db)):
+def create_incident(inc: IncidentCreate, request: Request, db: Session = Depends(get_db)):
     """Creates a new incident record."""
+    check_optional_bearer_roles(request, "Authority")
     code = f"INC-{int(datetime.now(timezone.utc).timestamp()) % 100000}"
     priority_level, p_score = engine_instance.calculate_incident_priority(
         critical_facility_impact=1 if inc.severity == "Critical" else 0,
@@ -1233,12 +1345,16 @@ def create_incident(inc: IncidentCreate, db: Session = Depends(get_db)):
 
     db.commit()
     db.refresh(record)
+    broadcast_portal_event("incident_updated", {"incident_id": record.id, "incident_code": record.incident_code, "status": record.status})
+    if inc.complaint_id:
+        broadcast_portal_event("complaint_updated", {"complaint_id": inc.complaint_id, "incident_id": record.id})
     return record
 
 
 @app.post("/api/incidents/{incident_id}/acknowledge", response_model=IncidentResponse)
-def acknowledge_incident(incident_id: int, db: Session = Depends(get_db)):
+def acknowledge_incident(incident_id: int, request: Request, db: Session = Depends(get_db)):
     """Authority acknowledges an alert."""
+    check_optional_bearer_roles(request, "Authority")
     incident = db.query(Incident).filter(Incident.id == incident_id).first()
     if not incident:
         raise HTTPException(status_code=404, detail="Incident not found.")
@@ -1247,6 +1363,7 @@ def acknowledge_incident(incident_id: int, db: Session = Depends(get_db)):
     incident.status = "Acknowledged"
     db.commit()
     db.refresh(incident)
+    broadcast_portal_event("incident_updated", {"incident_id": incident.id, "incident_code": incident.incident_code, "status": incident.status})
     return incident
 
 
@@ -1265,8 +1382,9 @@ def get_engineers(db: Session = Depends(get_db)):
 
 
 @app.post("/api/engineers", response_model=EngineerResponse)
-def add_engineer(eng: EngineerCreate, db: Session = Depends(get_db)):
+def add_engineer(eng: EngineerCreate, request: Request, db: Session = Depends(get_db)):
     """Adds a new engineer identity to the database."""
+    check_optional_bearer_roles(request, "Authority")
     clean_name = eng.name.strip()
     clean_email = (eng.email or "").strip() or f"{clean_name.lower().replace(' ', '.')}@water.gov"
     clean_phone = (eng.phone or "").strip() or "+1-555-0199"
@@ -1288,19 +1406,46 @@ def add_engineer(eng: EngineerCreate, db: Session = Depends(get_db)):
 def _serialize_work_order(db: Session, o: WorkOrder) -> WorkOrderResponse:
     eng_name = o.engineer.name if o.engineer else None
     comp = db.query(CitizenComplaint).filter(CitizenComplaint.id == o.complaint_id).first() if o.complaint_id else None
+    if not comp and o.incident_id:
+        comp = db.query(CitizenComplaint).filter(CitizenComplaint.incident_id == o.incident_id).order_by(CitizenComplaint.id.asc()).first()
+    inc = o.incident or (db.query(Incident).filter(Incident.id == o.incident_id).first() if o.incident_id else None)
     susc = None
     if o.suspected_components_json:
         try:
             susc = json.loads(o.suspected_components_json)
         except Exception:
             susc = None
-    ev_cnt = db.query(RepairEvidence).filter(RepairEvidence.work_order_id == o.id).count()
+    ev_rows = db.query(RepairEvidence).filter(RepairEvidence.work_order_id == o.id).order_by(RepairEvidence.id.desc()).all()
+    ev_base = (UPLOADS_DIR / "evidence").resolve()
+    ev_items = []
+    for ev in ev_rows:
+        has_img = False
+        if ev.file_path:
+            try:
+                tp = Path(ev.file_path).resolve()
+                has_img = (ev_base in tp.parents) and tp.exists()
+            except Exception:
+                has_img = False
+        if has_img:
+            ev_items.append({
+                "id": ev.id,
+                "photo_type": ev.photo_type,
+                "caption": ev.caption,
+                "uploaded_at": ev.uploaded_at.isoformat() if ev.uploaded_at else None,
+                "photo_url": f"/api/work-orders/{o.id}/evidence/{ev.id}/photo",
+            })
     return WorkOrderResponse(
         id=o.id,
         order_code=o.order_code,
         incident_id=o.incident_id,
-        complaint_id=o.complaint_id,
+        complaint_id=o.complaint_id or (comp.id if comp else None),
         complaint_code=comp.complaint_code if comp else None,
+        complaint_lat=comp.latitude if comp else None,
+        complaint_lon=comp.longitude if comp else None,
+        complaint_address=comp.address_text if comp else None,
+        incident_code=inc.incident_code if inc else None,
+        incident_severity=inc.severity if inc else None,
+        incident_status=inc.status if inc else None,
         engineer_id=o.engineer_id,
         engineer_name=eng_name,
         suspected_pipe=o.suspected_pipe,
@@ -1310,7 +1455,8 @@ def _serialize_work_order(db: Session, o: WorkOrder) -> WorkOrderResponse:
         investigation_instructions=o.investigation_instructions,
         inspection_outcome=o.inspection_outcome,
         repair_action=o.repair_action,
-        evidence_count=ev_cnt,
+        evidence_count=len(ev_items),
+        evidence_items=ev_items,
         priority=o.priority,
         status=o.status,
         notes=o.notes,
@@ -1389,8 +1535,12 @@ def login_portal(req: LoginRequest, db: Session = Depends(get_db)):
 
 
 @app.get("/api/engineers/{engineer_id}/work-orders", response_model=List[WorkOrderResponse])
-def get_engineer_work_orders(engineer_id: int, db: Session = Depends(get_db)):
+def get_engineer_work_orders(engineer_id: int, request: Request, db: Session = Depends(get_db)):
     """Returns work orders specifically assigned to a particular field engineer."""
+    user = check_optional_bearer_roles(request, "Authority", "Field Engineer")
+    if user and str(user.get("role") or "").strip().lower() == "field engineer":
+        if str(user.get("id")) != str(engineer_id):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Engineers may only view their own assigned work orders.")
     orders = db.query(WorkOrder).filter(WorkOrder.engineer_id == engineer_id).order_by(WorkOrder.id.desc()).all()
     return [_serialize_work_order(db, o) for o in orders]
 
@@ -1483,8 +1633,9 @@ def _sync_complaints_for_work_order(
 
 
 @app.post("/api/work-orders", response_model=WorkOrderResponse)
-def create_work_order(wo: WorkOrderCreate, db: Session = Depends(get_db)):
+def create_work_order(wo: WorkOrderCreate, request: Request, db: Session = Depends(get_db)):
     """Creates a work order for an incident (and automatically links matching citizen complaints)."""
+    check_optional_bearer_roles(request, "Authority")
     order_code = f"WO-{int(datetime.now(timezone.utc).timestamp()) % 100000}"
     eng_id = wo.engineer_id
     if not eng_id:
@@ -1529,12 +1680,17 @@ def create_work_order(wo: WorkOrderCreate, db: Session = Depends(get_db)):
 
     db.commit()
     db.refresh(record)
-    return _serialize_work_order(db, record)
+    out = _serialize_work_order(db, record)
+    broadcast_portal_event("work_order_updated", {"work_order_id": out.id, "order_code": out.order_code, "engineer_id": out.engineer_id, "status": out.status, "complaint_code": out.complaint_code})
+    if out.complaint_code:
+        broadcast_portal_event("complaint_updated", {"complaint_code": out.complaint_code, "status": "Assigned"})
+    return out
 
 
 @app.post("/api/work-orders/{work_order_id}/assign", response_model=WorkOrderResponse)
-def assign_engineer(work_order_id: int, req: AssignEngineerRequest, db: Session = Depends(get_db)):
+def assign_engineer(work_order_id: int, req: AssignEngineerRequest, request: Request, db: Session = Depends(get_db)):
     """Assigns an engineer to a work order."""
+    check_optional_bearer_roles(request, "Authority")
     wo = db.query(WorkOrder).filter(WorkOrder.id == work_order_id).first()
     if not wo:
         raise HTTPException(status_code=404, detail="Work order not found.")
@@ -1549,15 +1705,23 @@ def assign_engineer(work_order_id: int, req: AssignEngineerRequest, db: Session 
     _sync_complaints_for_work_order(db, wo, req_notes=f"Assigned to engineer {eng.name}.")
     db.commit()
     db.refresh(wo)
-    return _serialize_work_order(db, wo)
+    out = _serialize_work_order(db, wo)
+    broadcast_portal_event("work_order_updated", {"work_order_id": out.id, "order_code": out.order_code, "engineer_id": out.engineer_id, "status": out.status, "complaint_code": out.complaint_code})
+    if out.complaint_code:
+        broadcast_portal_event("complaint_updated", {"complaint_code": out.complaint_code, "status": "Assigned"})
+    return out
 
 
 @app.patch("/api/work-orders/{work_order_id}", response_model=WorkOrderResponse)
-def update_work_order(work_order_id: int, req: WorkOrderUpdate, db: Session = Depends(get_db)):
+def update_work_order(work_order_id: int, req: WorkOrderUpdate, request: Request, db: Session = Depends(get_db)):
     """Updates work order status, field inspection outcome, repair action, and syncs all linked complaints."""
+    user = check_optional_bearer_roles(request, "Authority", "Field Engineer")
     wo = db.query(WorkOrder).filter(WorkOrder.id == work_order_id).first()
     if not wo:
         raise HTTPException(status_code=404, detail="Work order not found.")
+    if user and str(user.get("role") or "").strip().lower() == "field engineer":
+        if wo.engineer_id and str(wo.engineer_id) != str(user.get("id")):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Engineers may only update their own assigned work orders.")
 
     now_dt = datetime.now(timezone.utc)
     if req.status:
@@ -1603,21 +1767,31 @@ def update_work_order(work_order_id: int, req: WorkOrderUpdate, db: Session = De
 
     db.commit()
     db.refresh(wo)
-    return _serialize_work_order(db, wo)
+    out = _serialize_work_order(db, wo)
+    broadcast_portal_event("work_order_updated", {"work_order_id": out.id, "order_code": out.order_code, "engineer_id": out.engineer_id, "status": out.status, "complaint_code": out.complaint_code})
+    broadcast_portal_event("incident_updated", {"incident_id": out.incident_id})
+    if out.complaint_code:
+        broadcast_portal_event("complaint_updated", {"complaint_code": out.complaint_code})
+    return out
 
 
 @app.post("/api/work-orders/{work_order_id}/evidence")
 async def upload_repair_evidence(
     work_order_id: int,
+    request: Request,
     photo_type: str = Form("inspection"),
     caption: str = Form(""),
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
 ):
     """Uploads repair photograph evidence securely."""
+    user = check_optional_bearer_roles(request, "Authority", "Field Engineer")
     wo = db.query(WorkOrder).filter(WorkOrder.id == work_order_id).first()
     if not wo:
         raise HTTPException(status_code=404, detail="Work order not found.")
+    if user and str(user.get("role") or "").strip().lower() == "field engineer":
+        if wo.engineer_id and str(wo.engineer_id) != str(user.get("id")):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Engineers may only upload evidence for their own work orders.")
 
     raw = await file.read()
     try:
@@ -1639,12 +1813,14 @@ async def upload_repair_evidence(
     db.add(record)
     db.commit()
     db.refresh(record)
+    broadcast_portal_event("evidence_uploaded", {"work_order_id": wo.id, "evidence_id": record.id, "engineer_id": wo.engineer_id})
 
     return {
         "status": "success",
         "evidence_id": record.id,
         "photo_type": record.photo_type,
         "filename": safe_name,
+        "photo_url": f"/api/work-orders/{wo.id}/evidence/{record.id}/photo",
     }
 
 
@@ -1658,17 +1834,35 @@ def list_repair_evidence(work_order_id: int, db: Session = Depends(get_db)):
             "photo_type": e.photo_type,
             "caption": e.caption,
             "uploaded_at": e.uploaded_at.isoformat() if e.uploaded_at else None,
+            "photo_url": f"/api/work-orders/{work_order_id}/evidence/{e.id}/photo",
         }
         for e in items
     ]
+
+
+@app.get("/api/work-orders/{work_order_id}/evidence/{evidence_id}/photo")
+def get_repair_evidence_photo(work_order_id: int, evidence_id: int, db: Session = Depends(get_db)):
+    """Serves an uploaded repair evidence photo inside the evidence sandbox."""
+    ev = db.query(RepairEvidence).filter(
+        RepairEvidence.id == evidence_id,
+        RepairEvidence.work_order_id == work_order_id,
+    ).first()
+    if not ev or not ev.file_path:
+        raise HTTPException(status_code=404, detail="Evidence photo not found.")
+    target = Path(ev.file_path).resolve()
+    base = (UPLOADS_DIR / "evidence").resolve()
+    if base not in target.parents or not target.exists():
+        raise HTTPException(status_code=404, detail="Evidence file missing.")
+    return FileResponse(str(target))
 
 
 # ==========================================
 # 7. Post-Repair Verification & Performance
 # ==========================================
 @app.post("/api/recovery/verify", response_model=RecoveryResponse)
-def verify_recovery(req: RecoveryVerifyRequest, db: Session = Depends(get_db)):
+def verify_recovery(req: RecoveryVerifyRequest, request: Request, db: Session = Depends(get_db)):
     """Simulates post-repair hydraulic recovery."""
+    check_optional_bearer_roles(request, "Authority")
     incident = db.query(Incident).filter(Incident.id == req.incident_id).first()
     if not incident:
         raise HTTPException(status_code=404, detail="Incident not found.")
@@ -1719,6 +1913,8 @@ def verify_recovery(req: RecoveryVerifyRequest, db: Session = Depends(get_db)):
 
     db.commit()
     db.refresh(record)
+    broadcast_portal_event("incident_updated", {"incident_id": incident.id, "status": incident.status})
+    broadcast_portal_event("complaint_updated", {"incident_id": incident.id})
 
     return RecoveryResponse(
         incident_id=record.incident_id,
@@ -1840,6 +2036,55 @@ async def websocket_monitoring(websocket: WebSocket):
         logger.info("WebSocket client disconnected.")
     except Exception as e:
         logger.error(f"WebSocket error: {str(e)}")
+
+
+@app.websocket("/ws/events")
+async def websocket_portal_events(websocket: WebSocket):
+    """Real-time cross-portal event hub syncing Public, Authority, and Engineer dashboards."""
+    await websocket.accept()
+    portal_event_hub.ws_clients.add(websocket)
+    try:
+        await websocket.send_text(json.dumps({
+            "event": "connected",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }))
+        while True:
+            try:
+                await asyncio.wait_for(websocket.receive_text(), timeout=25.0)
+            except asyncio.TimeoutError:
+                await websocket.send_text(json.dumps({
+                    "event": "heartbeat",
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                }))
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
+        portal_event_hub.ws_clients.discard(websocket)
+
+
+@app.get("/api/events/stream")
+async def sse_portal_events(request: Request):
+    """Server-Sent Events stream fallback for real-time cross-portal synchronization."""
+    queue: asyncio.Queue = asyncio.Queue(maxsize=64)
+    portal_event_hub.sse_queues.add(queue)
+
+    async def event_generator():
+        try:
+            yield f"data: {json.dumps({'event': 'connected', 'timestamp': datetime.now(timezone.utc).isoformat()})}\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    msg = await asyncio.wait_for(queue.get(), timeout=20.0)
+                    yield f"data: {msg}\n\n"
+                except asyncio.TimeoutError:
+                    yield f"data: {json.dumps({'event': 'heartbeat', 'timestamp': datetime.now(timezone.utc).isoformat()})}\n\n"
+        finally:
+            portal_event_hub.sse_queues.discard(queue)
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
 
 
 # ==========================================
@@ -2019,6 +2264,12 @@ async def submit_public_complaint(
 
     db.commit()
     db.refresh(record)
+    await portal_event_hub.broadcast("complaint_submitted", {
+        "complaint_code": record.complaint_code,
+        "category": record.category,
+        "priority": record.priority,
+        "status": record.status,
+    })
 
     return {
         "status": "submitted",
@@ -2264,6 +2515,7 @@ def investigate_complaint_endpoint(
         )
     db.commit()
     db.refresh(c)
+    broadcast_portal_event("complaint_updated", {"complaint_id": c.id, "complaint_code": c.complaint_code, "status": c.status})
     return serialize_complaint_admin(db, c, include_investigation=True)
 
 
@@ -2312,6 +2564,7 @@ def update_complaint_status(
 
     db.commit()
     db.refresh(c)
+    broadcast_portal_event("complaint_updated", {"complaint_id": c.id, "complaint_code": c.complaint_code, "status": c.status})
     return serialize_complaint_admin(db, c, include_investigation=True)
 
 
@@ -2348,6 +2601,7 @@ def add_complaint_investigation_notes(
     ))
     db.commit()
     db.refresh(c)
+    broadcast_portal_event("complaint_updated", {"complaint_id": c.id, "complaint_code": c.complaint_code, "status": c.status})
     return serialize_complaint_admin(db, c, include_investigation=True)
 
 
@@ -2450,6 +2704,8 @@ def create_or_link_incident_from_complaint(
     db.commit()
     db.refresh(inc)
     db.refresh(c)
+    broadcast_portal_event("incident_updated", {"incident_id": inc.id, "incident_code": inc.incident_code})
+    broadcast_portal_event("complaint_updated", {"complaint_id": c.id, "complaint_code": c.complaint_code, "status": c.status})
     return {"created": True, "incident_id": inc.id, "incident_code": inc.incident_code, "complaint": serialize_complaint_admin(db, c, True)}
 
 
@@ -2554,6 +2810,14 @@ def assign_engineer_and_work_order_from_complaint(
     db.commit()
     db.refresh(wo)
     db.refresh(c)
+    broadcast_portal_event("work_order_updated", {
+        "work_order_id": wo.id,
+        "order_code": wo.order_code,
+        "engineer_id": wo.engineer_id,
+        "status": wo.status,
+        "complaint_code": c.complaint_code,
+    })
+    broadcast_portal_event("complaint_updated", {"complaint_id": c.id, "complaint_code": c.complaint_code, "status": c.status})
 
     return {
         "work_order": _serialize_work_order(db, wo),
@@ -2629,9 +2893,58 @@ def close_complaint_after_verification(
     )
     db.commit()
     db.refresh(c)
+    broadcast_portal_event("complaint_updated", {"complaint_id": c.id, "complaint_code": c.complaint_code, "status": c.status})
+    if c.work_order_id:
+        broadcast_portal_event("work_order_updated", {"work_order_id": c.work_order_id, "status": "Closed"})
 
     return {
         "complaint": serialize_complaint_admin(db, c, include_investigation=True),
         "recovery_verification": recovery_out,
         "notification": notif_res,
     }
+
+
+# ==========================================
+# 10. Multi-Portal Clean Entry Routes & Static Frontend Serving
+# ==========================================
+def _serve_frontend_file(filename: str):
+    target = FRONTEND_DIR / filename
+    if not target.exists():
+        raise HTTPException(status_code=404, detail=f"Frontend file '{filename}' not found.")
+    return FileResponse(
+        str(target),
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        },
+    )
+
+
+@app.get("/", include_in_schema=False)
+def serve_gateway_portal():
+    return _serve_frontend_file("index.html")
+
+
+@app.get("/authority", include_in_schema=False)
+@app.get("/authority/", include_in_schema=False)
+def serve_authority_portal():
+    return _serve_frontend_file("index.html")
+
+
+@app.get("/engineer", include_in_schema=False)
+@app.get("/engineer/", include_in_schema=False)
+def serve_engineer_portal():
+    return _serve_frontend_file("index.html")
+
+
+@app.get("/public", include_in_schema=False)
+@app.get("/public/", include_in_schema=False)
+@app.get("/citizen", include_in_schema=False)
+@app.get("/citizen.html", include_in_schema=False)
+def serve_public_portal():
+    return _serve_frontend_file("citizen.html")
+
+
+if FRONTEND_DIR.exists():
+    app.mount("/", StaticFiles(directory=str(FRONTEND_DIR), html=True), name="frontend")

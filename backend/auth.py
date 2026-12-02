@@ -144,3 +144,19 @@ def require_roles(*allowed_roles: str) -> Callable[[Request], Dict[str, Any]]:
         return user
 
     return _dependency
+
+
+def check_optional_bearer_roles(request: Request, *allowed_roles: str) -> Optional[Dict[str, Any]]:
+    """If a Bearer token is supplied, validates it and enforces allowed_roles; returns None if unauthenticated."""
+    token = extract_bearer_token(request)
+    if not token:
+        return None
+    user = decode_access_token(token)
+    allowed = {r.strip().lower() for r in allowed_roles}
+    role = str(user.get("role") or "").strip().lower()
+    if allowed and role not in allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Role '{user.get('role')}' does not have permission for this operation.",
+        )
+    return user

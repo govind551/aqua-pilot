@@ -10,13 +10,16 @@
   <!-- Leaflet CSS -->
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin=""/>
   <!-- Custom CSS -->
-  <link rel="stylesheet" href="style.css?v=20261202_n1">
+  <link rel="stylesheet" href="/style.css?v=20261202_n4">
   <!-- Chart.js -->
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.2/dist/chart.umd.min.js"></script>
   <!-- Leaflet JS -->
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
 </head>
 <body>
+  <!-- Global Toast Notifications (visible across Gateway, Authority & Mobile Engineer Portals) -->
+  <div id="toastContainer" class="toast-container"></div>
+
   <!-- DEDICATED PORTAL LOGIN SCREEN -->
   <div id="portalLoginScreen" class="portal-login-screen">
     <div class="login-modal-card">
@@ -92,10 +95,17 @@
 
       <div class="login-footer-info">
         <small class="text-muted">AquaPilot Intelligent Water Distribution Management System &bull; Secure Role-Based Access</small>
-        <div style="margin-top:10px; padding-top:10px; border-top:1px solid #e2e8f0;">
-          <a href="citizen.html" target="_blank" style="display:inline-flex; align-items:center; gap:6px; color:#0284c7; font-weight:700; font-size:13px; text-decoration:none;">
+        <div style="margin-top:10px; padding-top:10px; border-top:1px solid #e2e8f0; display:flex; flex-direction:column; gap:6px; align-items:center;">
+          <a href="/public" target="_blank" style="display:inline-flex; align-items:center; gap:6px; color:#0284c7; font-weight:700; font-size:13px; text-decoration:none;">
             💧 Citizen? Report or Track a Water Problem (Public Portal) &rarr;
           </a>
+          <div style="display:flex; gap:10px; flex-wrap:wrap; justify-content:center; font-size:11.5px; color:#64748b;">
+            <a href="/authority" style="color:#0369a1; text-decoration:none; font-weight:600;">/authority</a>
+            <span>&bull;</span>
+            <a href="/engineer" style="color:#059669; text-decoration:none; font-weight:600;">/engineer (Mobile)</a>
+            <span>&bull;</span>
+            <a href="/public" target="_blank" style="color:#0284c7; text-decoration:none; font-weight:600;">/public</a>
+          </div>
         </div>
       </div>
     </div>
@@ -168,6 +178,7 @@
         <div class="topbar-actions">
           <span class="badge badge-primary" style="background:#0284c7;color:#fff;" id="userRoleBadge">🏛️ Municipal Authority</span>
           <span class="badge badge-neutral" id="simEngineBadge">Engine: EPANET / WNTR</span>
+          <button class="btn btn-sm btn-outline" id="showAccessUrlsBtn" title="Multi-Device & Phone URLs">📱 Connect Phone</button>
           <button class="btn btn-sm btn-outline" id="refreshBtn" title="Refresh Data">🔄 Refresh</button>
           <button class="btn btn-sm btn-outline" id="switchPortalBtn" title="Switch Portal">🚪 Switch Portal / Login</button>
           <div class="notif-wrapper" id="authNotifWrapper">
@@ -193,9 +204,6 @@
           </div>
         </div>
       </header>
-
-      <!-- Notification Toast Container -->
-      <div id="toastContainer" class="toast-container"></div>
 
       <!-- Content Views -->
       <div class="content-scroll">
@@ -1416,35 +1424,35 @@
 
     <!-- Engineer Main Content -->
     <main class="engineer-main-content">
-      <!-- Welcome Header -->
-      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:20px; flex-wrap:wrap; gap:12px;">
+      <!-- Welcome Header & Filter Bar -->
+      <div class="eng-header-row">
         <div>
-          <h1 style="font-size:22px; font-weight:700; color:var(--text-main); margin:0 0 4px 0;">
-            Assigned Incidents & Work Orders
+          <h1 class="eng-page-title">
+            Assigned Incidents &amp; Work Orders
           </h1>
-          <p style="margin:0; font-size:13px; color:var(--text-muted);">
-            Emergency incidents dispatched to you from Municipal Central Command. Update your status in real time to keep headquarters notified.
+          <p class="eng-page-subtitle">
+            Real-time field dispatch from Central Command. Updates sync live to operators and citizens.
           </p>
         </div>
-        <div style="display:flex; gap:8px;">
+        <div class="eng-filter-bar">
           <button class="btn btn-sm btn-outline eng-filter-btn active" data-filter="all">All (<span id="engFilterAllCount">0</span>)</button>
-          <button class="btn btn-sm btn-outline eng-filter-btn" data-filter="pending">Pending Acceptance (<span id="engFilterPendingCount">0</span>)</button>
-          <button class="btn btn-sm btn-outline eng-filter-btn" data-filter="active">Active Operations (<span id="engFilterActiveCount">0</span>)</button>
+          <button class="btn btn-sm btn-outline eng-filter-btn" data-filter="pending">Pending (<span id="engFilterPendingCount">0</span>)</button>
+          <button class="btn btn-sm btn-outline eng-filter-btn" data-filter="active">Active (<span id="engFilterActiveCount">0</span>)</button>
           <button class="btn btn-sm btn-outline eng-filter-btn" data-filter="completed">Completed (<span id="engFilterCompletedCount">0</span>)</button>
         </div>
       </div>
 
       <!-- Quick KPI Counters -->
-      <div class="metric-grid" style="margin-bottom:24px;">
+      <div class="metric-grid eng-kpi-grid" style="margin-bottom:18px;">
         <div class="metric-card">
           <span class="metric-title">Total Assigned</span>
           <div class="metric-value text-blue" id="engKpiTotal">0</div>
-          <span class="metric-sub">Assigned to your engineer profile</span>
+          <span class="metric-sub">Your profile</span>
         </div>
         <div class="metric-card">
           <span class="metric-title">Pending Acceptance</span>
           <div class="metric-value text-orange" id="engKpiPending">0</div>
-          <span class="metric-sub">Requires acknowledgement</span>
+          <span class="metric-sub">Needs acknowledgement</span>
         </div>
         <div class="metric-card">
           <span class="metric-title">In Progress / On Site</span>
@@ -1454,8 +1462,23 @@
         <div class="metric-card">
           <span class="metric-title">Completed / Repaired</span>
           <div class="metric-value text-green" id="engKpiCompleted">0</div>
-          <span class="metric-sub">Successfully resolved incidents</span>
+          <span class="metric-sub">Resolved incidents</span>
         </div>
+      </div>
+
+      <!-- Mobile/Desktop Dispatch View Tabs -->
+      <div class="eng-mobile-view-tabs">
+        <button type="button" class="btn btn-sm btn-primary eng-view-tab active" id="engTabOrdersBtn" data-eng-view="orders">📋 Work Orders</button>
+        <button type="button" class="btn btn-sm btn-outline eng-view-tab" id="engTabMapBtn" data-eng-view="map">🗺️ Dispatch Map</button>
+      </div>
+
+      <!-- Interactive Field Dispatch Map -->
+      <div class="card eng-map-card" id="engineerMapCard">
+        <div class="card-header" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+          <h3>🗺️ Field Dispatch &amp; Incident Location Map</h3>
+          <span class="badge badge-info" id="engMapFocusLabel">All Assigned Locations</span>
+        </div>
+        <div id="engineerFieldMap" class="map-container eng-field-map"></div>
       </div>
 
       <!-- Work Orders Feed -->
@@ -1568,7 +1591,23 @@
     </div>
   </div>
 
+  <!-- MULTI-DEVICE PORTAL URLS MODAL -->
+  <div id="accessUrlsModal" class="modal-backdrop" style="display:none;">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>📱 Simultaneous Three-Portal &amp; Mobile Setup</h3>
+        <button class="btn-close" id="closeAccessUrlsModalBtn" type="button">&times;</button>
+      </div>
+      <div class="modal-body" id="accessUrlsModalBody">
+        <p class="small text-muted">Loading live LAN and portal addresses...</p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-primary" id="doneAccessUrlsModalBtn">Close</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Custom App JS -->
-  <script src="app.js?v=20261202_n5"></script>
+  <script src="/app.js?v=20261202_n8"></script>
 </body>
 </html>
